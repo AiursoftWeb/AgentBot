@@ -118,3 +118,24 @@ public class GitLabPipelineDto
     [JsonPropertyName("status")]
     public string Status { get; set; } = string.Empty;
 }
+
+public class GitLabPipelineJobDto
+{
+    [JsonPropertyName("id")]
+    public int Id { get; set; }
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("status")]
+    public string Status { get; set; } = string.Empty;
+
+    [JsonPropertyName("stage")]
+    public string Stage { get; set; } = string.Empty;
+
+    [JsonPropertyName("failure_reason")]
+    public string? FailureReason { get; set; }
+
+    [JsonPropertyName("allow_failure")]
+    public bool AllowFailure { get; set; }
+}

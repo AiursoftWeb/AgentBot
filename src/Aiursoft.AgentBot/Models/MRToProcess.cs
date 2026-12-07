@@ -16,4 +16,5 @@ public class MRToProcess
     public MergeRequestDiscussionDecision? DiscussionDecision { get; init; }
     public int AutomationRound { get; init; }
     public string ReviewCommitSha { get; init; } = string.Empty;
+    public IReadOnlyList<GitLabPipelineJobDto> ActionableFailedJobs { get; init; } = [];
 }

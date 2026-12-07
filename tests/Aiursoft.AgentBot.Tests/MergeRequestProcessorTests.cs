@@ -39,6 +39,17 @@ public class MergeRequestProcessorTests
     private bool _failDiscussions;
     private GitLabUser _botUser = new();
     private List<GitLabMergeRequestDto> _botMrList = new();
+    private List<GitLabPipelineJobDto> _pipelineJobs =
+    [
+        new GitLabPipelineJobDto
+        {
+            Id = 1,
+            Name = "test",
+            Stage = "validate",
+            Status = "failed",
+            FailureReason = "script_failure"
+        }
+    ];
     private readonly JsonSerializerOptions _jsonOptions = new() { PropertyNameCaseInsensitive = true };
 
     [TestInitialize]
@@ -124,6 +135,13 @@ public class MergeRequestProcessorTests
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent("{}")
+                });
+            }
+            if (req.Method == HttpMethod.Get && url.Contains("/pipelines/") && url.Contains("/jobs"))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(_pipelineJobs))
                 });
             }
             if (req.Method == HttpMethod.Get && url.Contains("source_branch=fix-mr-1"))
@@ -836,4 +854,168 @@ public class MergeRequestProcessorTests
         Assert.IsEmpty(_workspaceManagerMock.PushCalls);
     }
 
+
+    [TestMethod]
+    [DataRow("deploy", "script_failure")]
+    [DataRow("deploy", "job_execution_timeout")]
+    [DataRow("validate", "server_timeout_running")]
+    [DataRow("validate", "no_updates_running")]
+    [DataRow("build", "runner_system_failure")]
+    public async Task ProcessMergeRequestsAsync_PipelineFailedOnlyDueToDeployOrTimeout_SkipsRepair(string stage, string failureReason)
+    {
+        var server = new Server
+        {
+            Provider = "GitLab",
+            UserName = "bot-user",
+            Token = "token",
+            EndPoint = "https://gitlab.com",
+            DisplayName = "Bot",
+            UserEmail = "bot@aiursoft.com"
+        };
+        _gitLabMrList =
+        [
+            new GitLabMergeRequestDto
+            {
+                Iid = 1,
+                Title = "Bot-owned MR",
+                ProjectId = 101,
+                SourceProjectId = 101,
+                SourceBranch = "feature",
+                TargetBranch = "main",
+                Author = new GitLabUser { Username = "bot-user", Id = 123 }
+            }
+        ];
+        _pipelineJobs =
+        [
+            new GitLabPipelineJobDto
+            {
+                Id = 99,
+                Name = "job",
+                Stage = stage,
+                Status = "failed",
+                FailureReason = failureReason
+            }
+        ];
+        _versionControlMock.GetRepositoryHandler = (_, _, _, _) => Task.FromResult(new Repository
+        {
+            Name = "repo",
+            CloneUrl = "https://gitlab.com/bot-user/repo.git",
+            DefaultBranch = "main"
+        });
+        _versionControlMock.GetMergeRequestDetailsHandler = (_, _, _, _, _) => Task.FromResult(
+            JsonSerializer.Deserialize<DetailedMergeRequest>(
+                "{\"HasConflicts\":false,\"MrPipeline\":{\"Id\":555,\"Status\":\"failed\",\"WebUrl\":\"http://gitlab.com/pipeline/555\"}}",
+                _jsonOptions)!);
+
+        var workflowEngine = new BotWorkflowEngine(
+            _versionControlMock,
+            _workspaceManagerMock,
+            _aiCliServiceMock,
+            _commandServiceMock,
+            _options,
+            NullLogger<BotWorkflowEngine>.Instance);
+        var processor = new MergeRequestProcessor(
+            _versionControlMock,
+            workflowEngine,
+            _discussionService,
+            _httpWrapper,
+            _options,
+            _loggerMock);
+
+        var result = await processor.ProcessMergeRequestsAsync(server);
+
+        Assert.IsTrue(result.Success);
+        Assert.AreEqual(0, _aiCliServiceMock.InvokeAiCliAsyncCalls.Count);
+        Assert.IsEmpty(_postedNotes);
+    }
+
+    [TestMethod]
+    public async Task ProcessMergeRequestsAsync_PipelineMixedFailures_FetchesOnlyActionableJobLogs()
+    {
+        var server = new Server
+        {
+            Provider = "GitLab",
+            UserName = "bot-user",
+            Token = "token",
+            EndPoint = "https://gitlab.com",
+            DisplayName = "Bot",
+            UserEmail = "bot@aiursoft.com"
+        };
+        _gitLabMrList =
+        [
+            new GitLabMergeRequestDto
+            {
+                Iid = 1,
+                Title = "Bot-owned MR",
+                ProjectId = 101,
+                SourceProjectId = 101,
+                SourceBranch = "feature",
+                TargetBranch = "main",
+                Author = new GitLabUser { Username = "bot-user", Id = 123 }
+            }
+        ];
+        _pipelineJobs =
+        [
+            new GitLabPipelineJobDto
+            {
+                Id = 20,
+                Name = "test",
+                Stage = "validate",
+                Status = "failed",
+                FailureReason = "script_failure"
+            },
+            new GitLabPipelineJobDto
+            {
+                Id = 21,
+                Name = "validate_docker",
+                Stage = "validate",
+                Status = "failed",
+                FailureReason = "server_timeout_running"
+            }
+        ];
+        _versionControlMock.GetRepositoryHandler = (_, _, _, _) => Task.FromResult(new Repository
+        {
+            Name = "repo",
+            CloneUrl = "https://gitlab.com/bot-user/repo.git",
+            DefaultBranch = "main"
+        });
+        _versionControlMock.GetMergeRequestDetailsHandler = (_, _, _, _, _) => Task.FromResult(
+            JsonSerializer.Deserialize<DetailedMergeRequest>(
+                "{\"HasConflicts\":false,\"MrPipeline\":{\"Id\":555,\"Status\":\"failed\",\"WebUrl\":\"http://gitlab.com/pipeline/555\"}}",
+                _jsonOptions)!);
+
+        var fetchedJobIds = new List<int>();
+        _versionControlMock.GetJobLogHandler = (_, _, _, jobId) =>
+        {
+            fetchedJobIds.Add(jobId);
+            return Task.FromResult($"Failure trace for job {jobId}");
+        };
+        _aiCliServiceMock.InvokeAiCliAsyncHandler = (_, prompt, _) =>
+        {
+            StringAssert.Contains(prompt, "Failure trace for job 20");
+            Assert.IsFalse(prompt.Contains("validate_docker", StringComparison.Ordinal));
+            return Task.FromResult((true, "Fixed", string.Empty));
+        };
+
+        var workflowEngine = new BotWorkflowEngine(
+            _versionControlMock,
+            _workspaceManagerMock,
+            _aiCliServiceMock,
+            _commandServiceMock,
+            _options,
+            NullLogger<BotWorkflowEngine>.Instance);
+        var processor = new MergeRequestProcessor(
+            _versionControlMock,
+            workflowEngine,
+            _discussionService,
+            _httpWrapper,
+            _options,
+            _loggerMock);
+
+        var result = await processor.ProcessMergeRequestsAsync(server);
+
+        Assert.IsTrue(result.Success);
+        CollectionAssert.AreEqual(new[] { 20 }, fetchedJobIds);
+        Assert.AreEqual(1, _aiCliServiceMock.InvokeAiCliAsyncCalls.Count);
+    }
 }

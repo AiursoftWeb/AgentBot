@@ -69,7 +69,37 @@ public class PipelineProcessor(
             var latestPipeline = pipelines.FirstOrDefault();
             if (latestPipeline != null && latestPipeline.Status == "failed")
             {
-                logger.LogWarning("Pipeline failed for {ProjectName} on branch {Branch}. Checking if issue already exists...", project.Name, project.DefaultBranch);
+                logger.LogWarning("Pipeline #{PipelineId} failed for {ProjectName} on branch {Branch}. Inspecting failed jobs...", latestPipeline.Id, project.Name, project.DefaultBranch);
+
+                var jobsUrl = $"{server.EndPoint.TrimEnd('/')}/api/v4/projects/{project.Id}/pipelines/{latestPipeline.Id}/jobs";
+                var jobs = await GitLabPagination.GetAllAsync<GitLabPipelineJobDto>(httpWrapper, jobsUrl, server.Token);
+                var failedJobs = jobs
+                    .Where(j => string.Equals(j.Status, "failed", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                var actionableFailedJobs = failedJobs
+                    .Where(PipelineFailureFilter.IsActionableFailure)
+                    .ToList();
+
+                if (actionableFailedJobs.Count == 0)
+                {
+                    if (failedJobs.Count > 0)
+                    {
+                        logger.LogInformation(
+                            "Pipeline #{PipelineId} for {ProjectName} failed only in non-actionable jobs (deploy stage or infrastructure/timeout failures): {Jobs}. Skipping issue creation.",
+                            latestPipeline.Id,
+                            project.Name,
+                            string.Join(", ", failedJobs.Select(PipelineFailureFilter.FormatJobSummary)));
+                    }
+                    else
+                    {
+                        logger.LogInformation(
+                            "Pipeline #{PipelineId} for {ProjectName} has no failed jobs to act on. Skipping issue creation.",
+                            latestPipeline.Id,
+                            project.Name);
+                    }
+
+                    return;
+                }
 
                 var issueTitle = "主分支的编译管道失败";
                 if (await IssueAlreadyExistsAsync(server, project.Id, issueTitle))
@@ -79,7 +109,7 @@ public class PipelineProcessor(
                 }
 
                 logger.LogInformation("Creating issue for failed pipeline in {ProjectName}...", project.Name);
-                var logs = await GetFailureLogsAsync(server, project.Id, latestPipeline.Id);
+                var logs = await GetFailureLogsAsync(server, project.Id, latestPipeline.Id, actionableFailedJobs);
                 await CreateIssueAsync(server, project.Id, issueTitle, logs);
             }
             else if (latestPipeline?.Status == "success")
@@ -132,12 +162,14 @@ public class PipelineProcessor(
         }
     }
 
-    private async Task<string> GetFailureLogsAsync(Server server, int projectId, int pipelineId)
+    private async Task<string> GetFailureLogsAsync(
+        Server server,
+        int projectId,
+        int pipelineId,
+        IReadOnlyCollection<GitLabPipelineJobDto> failedJobs)
     {
         try
         {
-            var jobs = await versionControl.GetPipelineJobs(server.EndPoint, server.Token, projectId, pipelineId);
-            var failedJobs = jobs.Where(j => j.Status == "failed").ToList();
             var allLogs = new StringBuilder();
             allLogs.AppendLine("主分支的编译管道失败。");
             allLogs.AppendLine($"Pipeline ID: {pipelineId}");
