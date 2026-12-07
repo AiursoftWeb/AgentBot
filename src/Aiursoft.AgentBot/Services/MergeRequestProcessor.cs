@@ -118,6 +118,16 @@ public class MergeRequestProcessor(
 
             var hasNewHumanReview = discussionDecision?.Action == MergeRequestDiscussionAction.ImplementFeedback;
             var pipelineFailed = details.Pipeline?.Status == "failed";
+            IReadOnlyList<GitLabPipelineJobDto> actionableFailedJobs = [];
+            if (pipelineFailed && details.Pipeline != null)
+            {
+                var pipelineProjectId = mr.SourceProjectId > 0 ? mr.SourceProjectId : mr.ProjectId;
+                (pipelineFailed, actionableFailedJobs) = await InspectPipelineFailuresAsync(
+                    server,
+                    pipelineProjectId,
+                    details.Pipeline.Id,
+                    mr.IID);
+            }
 
             if (hasConflicts || hasNewHumanReview || pipelineFailed)
             {
@@ -172,7 +182,8 @@ public class MergeRequestProcessor(
                     AuthorName = authorName,
                     Discussions = discussions,
                     DiscussionDecision = discussionDecision,
-                    AutomationRound = automaticRound
+                    AutomationRound = automaticRound,
+                    ActionableFailedJobs = actionableFailedJobs
                 });
             }
             else
@@ -289,7 +300,7 @@ Recent discussions and feedback:
             return (BuildReviewPrompt(basePrompt, implementationBrief), reviewCommitMessage);
         }
 
-        var logs = await GetFailureLogsAsync(server, pipelineProjectId, item.Details.Pipeline!.Id);
+        var logs = await GetFailureLogsAsync(server, pipelineProjectId, item.Details.Pipeline!.Id, item.ActionableFailedJobs);
         return (BuildFailurePrompt(basePrompt, item.Details, logs), $"Fix pipeline failure for MR #{item.SearchResult.IID}\n\nAutomatically generated fix by Agent Bot.");
     }
 
@@ -488,12 +499,90 @@ Pažljivo pregledajte promjene prije spajanja.");
         }
     }
 
-    private async Task<string> GetFailureLogsAsync(Server server, int projectId, int pipelineId)
+    private async Task<(bool HasActionableFailure, IReadOnlyList<GitLabPipelineJobDto> ActionableJobs)> InspectPipelineFailuresAsync(
+        Server server,
+        int projectId,
+        int pipelineId,
+        int mrIid)
     {
         try
         {
-            var jobs = await versionControl.GetPipelineJobs(server.EndPoint, server.Token, projectId, pipelineId);
-            var failedJobs = jobs.Where(j => j.Status == "failed").ToList();
+            if (server.Provider == "GitLab")
+            {
+                var jobsUrl = $"{server.EndPoint.TrimEnd('/')}/api/v4/projects/{projectId}/pipelines/{pipelineId}/jobs";
+                var jobs = await GitLabPagination.GetAllAsync<GitLabPipelineJobDto>(httpWrapper, jobsUrl, server.Token);
+                var failedJobs = jobs
+                    .Where(j => string.Equals(j.Status, "failed", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                var actionableJobs = failedJobs
+                    .Where(PipelineFailureFilter.IsActionableFailure)
+                    .ToList();
+
+                if (actionableJobs.Count == 0)
+                {
+                    if (failedJobs.Count > 0)
+                    {
+                        logger.LogInformation(
+                            "MR #{IID} pipeline #{PipelineId} failed only in non-actionable jobs (deploy stage or infrastructure/timeout failures): {Jobs}. Skipping pipeline repair.",
+                            mrIid,
+                            pipelineId,
+                            string.Join(", ", failedJobs.Select(PipelineFailureFilter.FormatJobSummary)));
+                    }
+                    else
+                    {
+                        logger.LogInformation(
+                            "MR #{IID} pipeline #{PipelineId} has no failed jobs to act on. Skipping pipeline repair.",
+                            mrIid,
+                            pipelineId);
+                    }
+
+                    return (false, []);
+                }
+
+                return (true, actionableJobs);
+            }
+
+            var genericJobs = await versionControl.GetPipelineJobs(server.EndPoint, server.Token, projectId, pipelineId);
+            var genericFailedJobs = genericJobs
+                .Where(j => string.Equals(j.Status, "failed", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            var genericActionable = genericFailedJobs
+                .Where(PipelineFailureFilter.IsActionableFailure)
+                .Select(j => new GitLabPipelineJobDto
+                {
+                    Id = j.Id,
+                    Name = j.Name ?? string.Empty,
+                    Status = j.Status ?? string.Empty,
+                    Stage = j.Stage ?? string.Empty
+                })
+                .ToList();
+
+            if (genericActionable.Count == 0)
+            {
+                logger.LogInformation(
+                    "MR #{IID} pipeline #{PipelineId} has no actionable failed jobs. Skipping pipeline repair.",
+                    mrIid,
+                    pipelineId);
+                return (false, []);
+            }
+
+            return (true, genericActionable);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to inspect pipeline #{PipelineId} jobs for MR #{IID}. Skipping pipeline repair.", pipelineId, mrIid);
+            return (false, []);
+        }
+    }
+
+    private async Task<string> GetFailureLogsAsync(
+        Server server,
+        int projectId,
+        int pipelineId,
+        IReadOnlyCollection<GitLabPipelineJobDto> failedJobs)
+    {
+        try
+        {
             var allLogs = new StringBuilder();
             foreach (var job in failedJobs)
             {

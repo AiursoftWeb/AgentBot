@@ -1,7 +1,6 @@
 using Aiursoft.AgentBot.Services;
 using Aiursoft.AgentBot.Models;
 using Aiursoft.NugetNinja.GitServerBase.Models;
-using Aiursoft.NugetNinja.GitServerBase.Models.Abstractions;
 using Aiursoft.NugetNinja.GitServerBase.Services;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -19,6 +18,7 @@ public class PipelineProcessorTests
     private ILogger<PipelineProcessor> _loggerMock = null!;
     private List<GitLabProjectDto> _starredProjects = new();
     private List<GitLabPipelineDto> _pipelines = new();
+    private List<GitLabPipelineJobDto> _pipelineJobs = new();
     private List<GitLabIssueDto> _existingIssues = new();
     private GitLabUser _botUser = new();
     private List<GitLabMergeRequestDto> _relatedMRs = new();
@@ -32,6 +32,7 @@ public class PipelineProcessorTests
         _versionControlMock = new StubVersionControlService();
         _loggerMock = NullLogger<PipelineProcessor>.Instance;
         _httpClientFactoryMock = new StubHttpClientFactory();
+        _pipelineJobs = new List<GitLabPipelineJobDto>();
 
         var handler = new FakeHttpMessageHandler((req) =>
         {
@@ -48,6 +49,13 @@ public class PipelineProcessorTests
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(JsonSerializer.Serialize(_pipelines))
+                });
+            }
+            if (req.Method == HttpMethod.Get && url.Contains("/pipelines/") && url.Contains("/jobs"))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(_pipelineJobs))
                 });
             }
             if (req.Method == HttpMethod.Get && url.Contains("/issues") && url.Contains("search="))
@@ -125,10 +133,20 @@ public class PipelineProcessorTests
             new GitLabPipelineDto { Id = 555, Status = "failed" }
         };
 
+        _pipelineJobs = new List<GitLabPipelineJobDto>
+        {
+            new GitLabPipelineJobDto
+            {
+                Id = 1,
+                Name = "test",
+                Stage = "validate",
+                Status = "failed",
+                FailureReason = "script_failure"
+            }
+        };
+
         _existingIssues = new List<GitLabIssueDto>();
         _botUser = new GitLabUser { Id = 123, Username = "bot-user" };
-
-        _versionControlMock.GetPipelineJobsHandler = (_, _, _, _) => Task.FromResult<IReadOnlyCollection<PipelineJob>>(new List<PipelineJob> { new PipelineJob { Id = 1, Name = "test", Status = "failed" } });
 
         _versionControlMock.GetJobLogHandler = (_, _, _, _) => Task.FromResult("Build error log");
 
@@ -154,6 +172,253 @@ public class PipelineProcessorTests
     }
 
     [TestMethod]
+    [DataRow("script_failure")]
+    [DataRow("job_execution_timeout")]
+    public async Task ProcessStarredProjectsAsync_DeployStageFailure_DoesNotCreateIssue(string failureReason)
+    {
+        var server = new Server
+        {
+            Provider = "GitLab",
+            UserName = "bot-user",
+            Token = "token",
+            EndPoint = "https://gitlab.com"
+        };
+
+        _starredProjects =
+        [
+            new GitLabProjectDto { Id = 101, Name = "Project1", DefaultBranch = "master" }
+        ];
+        _pipelines =
+        [
+            new GitLabPipelineDto { Id = 555, Status = "failed" }
+        ];
+        _pipelineJobs =
+        [
+            new GitLabPipelineJobDto { Id = 1, Name = "build", Stage = "build", Status = "success" },
+            new GitLabPipelineJobDto
+            {
+                Id = 2,
+                Name = "deploy_docker_all",
+                Stage = "deploy",
+                Status = "failed",
+                FailureReason = failureReason
+            }
+        ];
+
+        var processor = new PipelineProcessor(
+            _versionControlMock,
+            _httpWrapper,
+            _httpClientFactoryMock,
+            _loggerMock);
+
+        var result = await processor.ProcessStarredProjectsAsync(server);
+
+        Assert.IsTrue(result.Success);
+        Assert.IsNull(_capturedPostRequest);
+    }
+
+    [TestMethod]
+    [DataRow("job_execution_timeout")]
+    [DataRow("runner_system_failure")]
+    [DataRow("server_timeout_running")]
+    [DataRow("no_updates_running")]
+    [DataRow("stuck_or_timeout_failure")]
+    [DataRow("runner_provisioning_timeout")]
+    public async Task ProcessStarredProjectsAsync_InfrastructureOrTimeoutFailure_DoesNotCreateIssue(string failureReason)
+    {
+        var server = new Server
+        {
+            Provider = "GitLab",
+            UserName = "bot-user",
+            Token = "token",
+            EndPoint = "https://gitlab.com"
+        };
+
+        _starredProjects =
+        [
+            new GitLabProjectDto { Id = 101, Name = "Project1", DefaultBranch = "master" }
+        ];
+        _pipelines =
+        [
+            new GitLabPipelineDto { Id = 555, Status = "failed" }
+        ];
+        _pipelineJobs =
+        [
+            new GitLabPipelineJobDto
+            {
+                Id = 1,
+                Name = "validate_docker",
+                Stage = "validate",
+                Status = "failed",
+                FailureReason = failureReason
+            }
+        ];
+
+        var processor = new PipelineProcessor(
+            _versionControlMock,
+            _httpWrapper,
+            _httpClientFactoryMock,
+            _loggerMock);
+
+        var result = await processor.ProcessStarredProjectsAsync(server);
+
+        Assert.IsTrue(result.Success);
+        Assert.IsNull(_capturedPostRequest);
+    }
+
+    [TestMethod]
+    public async Task ProcessStarredProjectsAsync_AllowFailureJobOnly_DoesNotCreateIssue()
+    {
+        var server = new Server
+        {
+            Provider = "GitLab",
+            UserName = "bot-user",
+            Token = "token",
+            EndPoint = "https://gitlab.com"
+        };
+
+        _starredProjects =
+        [
+            new GitLabProjectDto { Id = 101, Name = "Project1", DefaultBranch = "master" }
+        ];
+        _pipelines =
+        [
+            new GitLabPipelineDto { Id = 555, Status = "failed" }
+        ];
+        _pipelineJobs =
+        [
+            new GitLabPipelineJobDto
+            {
+                Id = 1,
+                Name = "optional_lint",
+                Stage = "validate",
+                Status = "failed",
+                FailureReason = "script_failure",
+                AllowFailure = true
+            }
+        ];
+
+        var processor = new PipelineProcessor(
+            _versionControlMock,
+            _httpWrapper,
+            _httpClientFactoryMock,
+            _loggerMock);
+
+        var result = await processor.ProcessStarredProjectsAsync(server);
+
+        Assert.IsTrue(result.Success);
+        Assert.IsNull(_capturedPostRequest);
+    }
+
+    [TestMethod]
+    public async Task ProcessStarredProjectsAsync_NoFailedJobs_DoesNotCreateIssue()
+    {
+        var server = new Server
+        {
+            Provider = "GitLab",
+            UserName = "bot-user",
+            Token = "token",
+            EndPoint = "https://gitlab.com"
+        };
+
+        _starredProjects =
+        [
+            new GitLabProjectDto { Id = 101, Name = "Project1", DefaultBranch = "master" }
+        ];
+        _pipelines =
+        [
+            new GitLabPipelineDto { Id = 555, Status = "failed" }
+        ];
+        _pipelineJobs = [];
+
+        var processor = new PipelineProcessor(
+            _versionControlMock,
+            _httpWrapper,
+            _httpClientFactoryMock,
+            _loggerMock);
+
+        var result = await processor.ProcessStarredProjectsAsync(server);
+
+        Assert.IsTrue(result.Success);
+        Assert.IsNull(_capturedPostRequest);
+    }
+
+    [TestMethod]
+    public async Task ProcessStarredProjectsAsync_MixedFailures_IncludesOnlyActionableJobLogs()
+    {
+        var server = new Server
+        {
+            Provider = "GitLab",
+            UserName = "bot-user",
+            Token = "token",
+            EndPoint = "https://gitlab.com"
+        };
+
+        _starredProjects =
+        [
+            new GitLabProjectDto { Id = 101, Name = "Project1", DefaultBranch = "master" }
+        ];
+        _pipelines =
+        [
+            new GitLabPipelineDto { Id = 555, Status = "failed" }
+        ];
+        _pipelineJobs =
+        [
+            new GitLabPipelineJobDto
+            {
+                Id = 10,
+                Name = "test",
+                Stage = "validate",
+                Status = "failed",
+                FailureReason = "script_failure"
+            },
+            new GitLabPipelineJobDto
+            {
+                Id = 11,
+                Name = "validate_docker",
+                Stage = "validate",
+                Status = "failed",
+                FailureReason = "no_updates_running"
+            },
+            new GitLabPipelineJobDto
+            {
+                Id = 12,
+                Name = "deploy_docker_all",
+                Stage = "deploy",
+                Status = "failed",
+                FailureReason = "job_execution_timeout"
+            }
+        ];
+        _botUser = new GitLabUser { Id = 123, Username = "bot-user" };
+
+        var fetchedJobIds = new List<int>();
+        _versionControlMock.GetJobLogHandler = (_, _, _, jobId) =>
+        {
+            fetchedJobIds.Add(jobId);
+            return Task.FromResult($"Log for job {jobId}");
+        };
+
+        var processor = new PipelineProcessor(
+            _versionControlMock,
+            _httpWrapper,
+            _httpClientFactoryMock,
+            _loggerMock);
+
+        var result = await processor.ProcessStarredProjectsAsync(server);
+
+        Assert.IsTrue(result.Success);
+        CollectionAssert.AreEqual(new[] { 10 }, fetchedJobIds);
+        Assert.IsNotNull(_capturedPostRequest);
+
+        var body = await _capturedPostRequest.Content!.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        var description = doc.RootElement.GetProperty("description").GetString()!;
+        StringAssert.Contains(description, "Log for job 10");
+        Assert.IsFalse(description.Contains("deploy_docker_all", StringComparison.Ordinal));
+        Assert.IsFalse(description.Contains("validate_docker", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public async Task ProcessStarredProjectsAsync_IssueAlreadyExists_DoesNotCreateNewOne()
     {
         // Arrange
@@ -173,6 +438,18 @@ public class PipelineProcessorTests
         _pipelines = new List<GitLabPipelineDto>
         {
             new GitLabPipelineDto { Id = 555, Status = "failed" }
+        };
+
+        _pipelineJobs = new List<GitLabPipelineJobDto>
+        {
+            new GitLabPipelineJobDto
+            {
+                Id = 1,
+                Name = "test",
+                Stage = "validate",
+                Status = "failed",
+                FailureReason = "script_failure"
+            }
         };
 
         _existingIssues = new List<GitLabIssueDto>
